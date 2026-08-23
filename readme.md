@@ -84,6 +84,48 @@ CF_LOG_FILE='syslog' CF_LOG_LEVEL='INFO' \
 Run `./updatedns.sh --help` to see the complete command usage and all
 configuration variables.
 
+### Windows PowerShell
+
+`updatedns.ps1` provides the same DDNS update workflow for Windows PowerShell
+5.1 or PowerShell 7. Run it from PowerShell with one or more base names:
+
+```powershell
+$env:CF_API_TOKEN = 'your-api-token'
+$env:CF_ZONE_IDS = 'zone-id-1,zone-id-2'
+.\updatedns.ps1 router nas
+```
+
+It uses the same `.updatedns.conf` format, environment-variable precedence,
+default `updatedns.log` location, and `CF_LOG_LEVEL` values as the Bash
+script. Custom log files use `CF_LOG_FILE`; syslog mode sends RFC 5424 UDP
+messages to `CF_SYSLOG_HOST` and `CF_SYSLOG_PORT` (defaults: `127.0.0.1` and
+`514`). For example:
+
+```powershell
+$env:CF_LOG_FILE = 'C:\Logs\cloudflare-ddns.log'
+$env:CF_LOG_LEVEL = 'DEBUG'
+.\updatedns.ps1 router nas
+
+# Or send logs to a syslog receiver:
+$env:CF_LOG_FILE = 'syslog'
+$env:CF_SYSLOG_HOST = '192.0.2.10'
+.\updatedns.ps1 router nas
+```
+
+Use `.\updatedns.ps1 --help` for complete PowerShell command usage and
+`.\updatedns.ps1 --version` to display the script version.
+
+If Windows execution policy blocks local scripts, use a process-scoped bypass
+for the current session or invocation:
+
+```powershell
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+.\updatedns.ps1 router nas
+
+# Alternatively:
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\updatedns.ps1 router nas
+```
+
 This is a homemade way to replace no-ip.com DDNS and avoid its two-week renewal
 notice.
 
