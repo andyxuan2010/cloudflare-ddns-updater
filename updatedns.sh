@@ -13,6 +13,7 @@ set -Eeuo pipefail
 readonly SCRIPT_NAME="${0##*/}"
 readonly SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" && pwd -P)"
 readonly CONFIG_FILE="${CF_CONFIG_FILE:-${SCRIPT_DIR}/.updatedns.conf}"
+readonly DEFAULT_LOG_FILE="${SCRIPT_DIR}/${SCRIPT_NAME%.sh}.log"
 readonly CF_API_BASE_URL="${CF_API_BASE_URL:-https://api.cloudflare.com/client/v4}"
 readonly IP_SERVICE_URL="https://api4.ipify.org"
 readonly CURL_CONNECT_TIMEOUT="${CURL_CONNECT_TIMEOUT:-10}"
@@ -20,6 +21,9 @@ readonly CURL_MAX_TIME="${CURL_MAX_TIME:-30}"
 
 TTL="${CF_TTL:-120}"
 PROXIED="${CF_PROXIED:-false}"
+LOG_DESTINATION="${CF_LOG_FILE:-${DEFAULT_LOG_FILE}}"
+LOG_LEVEL="${CF_LOG_LEVEL:-INFO}"
+LOG_LEVEL_VALUE=20
 
 usage() {
   cat <<EOF
@@ -37,6 +41,8 @@ Configuration sources:
 Config file format:
   CF_API_TOKEN='your-api-token'
   CF_ZONE_IDS='zone-id-1,zone-id-2'
+  CF_LOG_FILE='${DEFAULT_LOG_FILE}'
+  CF_LOG_LEVEL='INFO'
 
   The file is optional, must contain simple KEY=value lines, and is never
   sourced as shell code. Keep it private; on Linux use: chmod 600 "${CONFIG_FILE}"
@@ -44,6 +50,9 @@ Config file format:
 Optional environment variables:
   CF_TTL              DNS TTL in seconds (default: 120)
   CF_PROXIED          Whether records should be proxied (default: false)
+  CF_LOG_FILE         Log file path, or "syslog" (default: ${DEFAULT_LOG_FILE})
+  CF_LOG_LEVEL        Minimum level: DEBUG, INFO, WARNING, ERROR, CRITICAL
+                      (default: INFO)
   CF_API_BASE_URL     Cloudflare API base URL
   CURL_CONNECT_TIMEOUT curl connection timeout in seconds (default: 10)
   CURL_MAX_TIME        curl request timeout in seconds (default: 30)
@@ -54,14 +63,87 @@ Example:
 EOF
 }
 
+log_level_value() {
+  case "${1^^}" in
+    DEBUG) printf '10' ;;
+    INFO) printf '20' ;;
+    WARNING|WARN) printf '30' ;;
+    ERROR) printf '40' ;;
+    CRITICAL|FATAL) printf '50' ;;
+    *) return 1 ;;
+  esac
+}
+
+syslog_priority() {
+  case "${1^^}" in
+    DEBUG) printf 'debug' ;;
+    INFO) printf 'info' ;;
+    WARNING|WARN) printf 'warning' ;;
+    ERROR) printf 'err' ;;
+    CRITICAL|FATAL) printf 'crit' ;;
+    *) return 1 ;;
+  esac
+}
+
 log() {
   local level="$1"
+  local message
+  local timestamp
+  local level_value
+  local priority
   shift
-  printf '%s [%s] %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$level" "$*"
+
+  level="${level^^}"
+  level_value=$(log_level_value "$level") || {
+    printf '%s: invalid log level: %s\n' "$SCRIPT_NAME" "$level" >&2
+    return 1
+  }
+
+  if ((level_value < LOG_LEVEL_VALUE)); then
+    return 0
+  fi
+
+  message="$*"
+  timestamp="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+
+  if [[ "${LOG_DESTINATION,,}" == 'syslog' ]]; then
+    priority=$(syslog_priority "$level") || return 1
+    if ! logger --tag "$SCRIPT_NAME" --priority "user.${priority}" -- "${timestamp} [${level}] ${message}"; then
+      printf '%s: unable to write to syslog\n' "$SCRIPT_NAME" >&2
+      return 1
+    fi
+  elif ! printf '%s [%s] %s\n' "$timestamp" "$level" "$message" >>"$LOG_DESTINATION"; then
+    printf '%s: unable to write to log file: %s\n' "$SCRIPT_NAME" "$LOG_DESTINATION" >&2
+    return 1
+  fi
 }
 
 log_error() {
-  log ERROR "$*" >&2
+  log ERROR "$*"
+}
+
+validate_logging_configuration() {
+  case "${LOG_LEVEL^^}" in
+    DEBUG|INFO|WARNING|ERROR|CRITICAL) ;;
+    WARN) LOG_LEVEL='WARNING' ;;
+    FATAL) LOG_LEVEL='CRITICAL' ;;
+    *) die "CF_LOG_LEVEL must be DEBUG, INFO, WARNING, ERROR, or CRITICAL" ;;
+  esac
+
+  LOG_LEVEL_VALUE=$(log_level_value "$LOG_LEVEL")
+
+  if [[ "${LOG_DESTINATION,,}" == 'syslog' ]]; then
+    command -v logger >/dev/null 2>&1 || {
+      printf '%s: CF_LOG_FILE=syslog requires the logger command\n' "$SCRIPT_NAME" >&2
+      exit 1
+    }
+  else
+    [[ -n "$LOG_DESTINATION" ]] || die "CF_LOG_FILE must not be empty"
+    if ! : >>"$LOG_DESTINATION"; then
+      printf '%s: cannot open log file: %s\n' "$SCRIPT_NAME" "$LOG_DESTINATION" >&2
+      exit 1
+    fi
+  fi
 }
 
 die() {
@@ -91,11 +173,11 @@ load_config_file() {
 
     [[ -z "$line" || "${line:0:1}" == '#' ]] && continue
 
-    if [[ "$line" =~ ^(CF_API_TOKEN|CF_ZONE_IDS)[[:space:]]*=[[:space:]]*(.*)$ ]]; then
+    if [[ "$line" =~ ^(CF_API_TOKEN|CF_ZONE_IDS|CF_LOG_FILE|CF_LOG_LEVEL)[[:space:]]*=[[:space:]]*(.*)$ ]]; then
       key="${BASH_REMATCH[1]}"
       value="${BASH_REMATCH[2]}"
     else
-      die "Invalid config entry at ${config_file}:${line_number}; expected CF_API_TOKEN=... or CF_ZONE_IDS=..."
+      die "Invalid config entry at ${config_file}:${line_number}; expected a supported KEY=value entry"
     fi
 
     if [[ "$value" == \'*\' ]]; then
@@ -112,6 +194,10 @@ load_config_file() {
       CF_API_TOKEN="$value"
     elif [[ "$key" == 'CF_ZONE_IDS' && -z "${CF_ZONE_IDS:-}" ]]; then
       CF_ZONE_IDS="$value"
+    elif [[ "$key" == 'CF_LOG_FILE' && -z "${CF_LOG_FILE:-}" ]]; then
+      CF_LOG_FILE="$value"
+    elif [[ "$key" == 'CF_LOG_LEVEL' && -z "${CF_LOG_LEVEL:-}" ]]; then
+      CF_LOG_LEVEL="$value"
     fi
   done <"$config_file"
 }
@@ -149,6 +235,8 @@ cf_api_request() {
 
   shift 2
 
+  log DEBUG "Cloudflare API request: ${method} ${path}"
+
   response=$(curl \
     --silent \
     --show-error \
@@ -183,6 +271,8 @@ cf_api_request() {
 get_public_ip() {
   local ip
   local curl_status=0
+
+  log DEBUG "Requesting the current public IPv4 address"
 
   ip=$(curl \
     --fail \
@@ -368,6 +458,9 @@ main() {
 
   validate_arguments "$@"
   load_config_file "$CONFIG_FILE"
+  LOG_DESTINATION="${CF_LOG_FILE:-${DEFAULT_LOG_FILE}}"
+  LOG_LEVEL="${CF_LOG_LEVEL:-INFO}"
+  validate_logging_configuration
   validate_configuration
   require_command curl
   require_command jq

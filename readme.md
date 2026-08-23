@@ -42,6 +42,21 @@ The default DNS TTL is 120 seconds and records are not proxied. These can be
 changed with `CF_TTL` and `CF_PROXIED`. See `./updatedns.sh --help` for all
 available settings.
 
+Logging defaults to `updatedns.log` in the same directory as `updatedns.sh`.
+Set `CF_LOG_FILE` to use another file, or set it to `syslog` to send messages
+through the system logger. `CF_LOG_LEVEL` sets the minimum level to record and
+accepts `DEBUG`, `INFO`, `WARNING`, `ERROR`, or `CRITICAL` (default: `INFO`).
+For example:
+
+```sh
+CF_LOG_FILE='/var/log/cloudflare-ddns.log' CF_LOG_LEVEL='WARNING' \
+  ./updatedns.sh router nas
+
+# Or configure the same settings in .updatedns.conf:
+CF_LOG_FILE='syslog'
+CF_LOG_LEVEL='INFO'
+```
+
 This is a homemade way to replace no-ip.com DDNS and avoid its two-week renewal
 notice.
 
