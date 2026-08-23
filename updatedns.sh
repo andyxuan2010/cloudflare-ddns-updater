@@ -57,8 +57,17 @@ Optional environment variables:
   CURL_CONNECT_TIMEOUT curl connection timeout in seconds (default: 10)
   CURL_MAX_TIME        curl request timeout in seconds (default: 30)
 
-Example:
+Examples:
+  # Append INFO and higher messages to ${DEFAULT_LOG_FILE}:
   CF_API_TOKEN='...' CF_ZONE_IDS='zone-id-1,zone-id-2' \\
+    ${SCRIPT_NAME} router nas
+
+  # Write DEBUG and higher messages to a specific file:
+  CF_LOG_FILE='/var/log/cloudflare-ddns.log' CF_LOG_LEVEL='DEBUG' \\
+    ${SCRIPT_NAME} router nas
+
+  # Send INFO and higher messages to syslog (requires logger):
+  CF_LOG_FILE='syslog' CF_LOG_LEVEL='INFO' \\
     ${SCRIPT_NAME} router nas
 EOF
 }

@@ -20,6 +20,13 @@ export CF_ZONE_IDS='zone-id-1,zone-id-2'
 ./updatedns.sh <BASE_NAME1> [<BASE_NAME2> ...]
 ```
 
+The command accepts one or more base names. For example, this updates the
+`router` and `nas` records in every configured zone:
+
+```sh
+./updatedns.sh router nas
+```
+
 As a fallback, create `.updatedns.conf` in the same directory as
 `updatedns.sh`:
 
@@ -44,18 +51,38 @@ available settings.
 
 Logging defaults to `updatedns.log` in the same directory as `updatedns.sh`.
 Set `CF_LOG_FILE` to use another file, or set it to `syslog` to send messages
-through the system logger. `CF_LOG_LEVEL` sets the minimum level to record and
-accepts `DEBUG`, `INFO`, `WARNING`, `ERROR`, or `CRITICAL` (default: `INFO`).
-For example:
+through the system logger. The parent directory of a custom log file must
+already exist and be writable. Syslog mode requires the `logger` command.
 
-```sh
-CF_LOG_FILE='/var/log/cloudflare-ddns.log' CF_LOG_LEVEL='WARNING' \
-  ./updatedns.sh router nas
+`CF_LOG_LEVEL` sets the minimum level to record, so `ERROR` records errors and
+critical messages but omits informational messages. It accepts `DEBUG`, `INFO`,
+`WARNING`, `ERROR`, or `CRITICAL` (default: `INFO`). For example:
 
-# Or configure the same settings in .updatedns.conf:
+To configure logging in `.updatedns.conf`, add the following optional lines:
+
+```ini
 CF_LOG_FILE='syslog'
 CF_LOG_LEVEL='INFO'
 ```
+
+```sh
+# Use the default log file:
+./updatedns.sh router nas
+
+# Use a custom log file and include debug messages:
+CF_LOG_FILE='/var/log/cloudflare-ddns.log' CF_LOG_LEVEL='DEBUG' \
+  ./updatedns.sh router nas
+
+# Send logs to syslog:
+CF_LOG_FILE='syslog' CF_LOG_LEVEL='INFO' \
+  ./updatedns.sh router nas
+
+# Or put those settings in .updatedns.conf and run normally:
+./updatedns.sh router nas
+```
+
+Run `./updatedns.sh --help` to see the complete command usage and all
+configuration variables.
 
 This is a homemade way to replace no-ip.com DDNS and avoid its two-week renewal
 notice.
