@@ -1,87 +1,397 @@
-#!/bin/bash
+#!/usr/bin/env bash
 
-# Cloudflare account details
-ZONE_IDS=("12345678910abcde" "12345678910abcde" "12345678910abcde")
-API_TOKEN="12345678910abcde"
+set -Eeuo pipefail
 
-# Check if at least one BASE_NAME is provided as an argument
-if [ "$#" -lt 1 ]; then
-  echo "Usage: $0 <BASE_NAME1> [<BASE_NAME2> ... <BASE_NAMEN>]"
+# Configuration is supplied through the environment or the optional local
+# .updatedns.conf file. Environment variables take precedence. CF_ZONE_IDS is
+# a comma-separated list.
+#
+#   export CF_API_TOKEN='...'
+#   export CF_ZONE_IDS='zone-id-1,zone-id-2'
+#   ./updatedns.sh host1 host2
+
+readonly SCRIPT_NAME="${0##*/}"
+readonly SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" && pwd -P)"
+readonly CONFIG_FILE="${CF_CONFIG_FILE:-${SCRIPT_DIR}/.updatedns.conf}"
+readonly CF_API_BASE_URL="${CF_API_BASE_URL:-https://api.cloudflare.com/client/v4}"
+readonly IP_SERVICE_URL="https://api4.ipify.org"
+readonly CURL_CONNECT_TIMEOUT="${CURL_CONNECT_TIMEOUT:-10}"
+readonly CURL_MAX_TIME="${CURL_MAX_TIME:-30}"
+
+TTL="${CF_TTL:-120}"
+PROXIED="${CF_PROXIED:-false}"
+
+usage() {
+  cat <<EOF
+Usage: ${SCRIPT_NAME} <BASE_NAME1> [<BASE_NAME2> ...]
+
+Update Cloudflare A records for each base name in each configured zone.
+
+Configuration sources:
+  CF_API_TOKEN  Cloudflare API token with DNS edit permission
+  CF_ZONE_IDS   Comma-separated Cloudflare zone IDs
+
+  These can be provided as environment variables or in ${CONFIG_FILE}.
+  Environment variables take precedence over values in the config file.
+
+Config file format:
+  CF_API_TOKEN='your-api-token'
+  CF_ZONE_IDS='zone-id-1,zone-id-2'
+
+  The file is optional, must contain simple KEY=value lines, and is never
+  sourced as shell code. Keep it private; on Linux use: chmod 600 "${CONFIG_FILE}"
+
+Optional environment variables:
+  CF_TTL              DNS TTL in seconds (default: 120)
+  CF_PROXIED          Whether records should be proxied (default: false)
+  CF_API_BASE_URL     Cloudflare API base URL
+  CURL_CONNECT_TIMEOUT curl connection timeout in seconds (default: 10)
+  CURL_MAX_TIME        curl request timeout in seconds (default: 30)
+
+Example:
+  CF_API_TOKEN='...' CF_ZONE_IDS='zone-id-1,zone-id-2' \\
+    ${SCRIPT_NAME} router nas
+EOF
+}
+
+log() {
+  local level="$1"
+  shift
+  printf '%s [%s] %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$level" "$*"
+}
+
+log_error() {
+  log ERROR "$*" >&2
+}
+
+die() {
+  log_error "$*"
   exit 1
-fi
-
-# Get your current public IP address
-IP=$(curl -s https://api.ipify.org)
-echo "Current IP: $IP"
-
-# Function to get domain name from zone ID
-get_domain_name() {
-  ZONE_ID=$1
-  DOMAIN_NAME=$(curl -s -X GET "https://api.cloudflare.com/client/v4/zones/${ZONE_ID}" \
-      -H "Authorization: Bearer ${API_TOKEN}" \
-      -H "Content-Type: application/json" | jq -r '.result.name')
-  echo $DOMAIN_NAME
 }
 
-# Function to update DNS record
-update_dns_record() {
-  ZONE_ID=$1
-  BASE_NAME=$2
+require_command() {
+  command -v "$1" >/dev/null 2>&1 || die "Required command not found: $1"
+}
 
-  # Get domain name from zone ID
-  DOMAIN_NAME=$(get_domain_name $ZONE_ID)
-  echo "DOMAIN_NAME of ZONE_ID=$ZONE_ID IS $DOMAIN_NAME"
-  if [ -z "$DOMAIN_NAME" ]; then
-    echo "Failed to get domain name for zone ${ZONE_ID}"
-    return
-  fi
+load_config_file() {
+  local config_file="$1"
+  local line
+  local line_number=0
+  local key
+  local value
 
-  # Construct fully qualified domain name (FQDN)
-  DNS_RECORD="${BASE_NAME}.${DOMAIN_NAME}" 
-  echo "Updating DNS record for: ${DNS_RECORD}"
+  [[ -e "$config_file" ]] || return 0
+  [[ -f "$config_file" ]] || die "Config path is not a regular file: ${config_file}"
 
-  # Get the DNS record ID by querying the current DNS record
-  RECORD_ID=$(curl -s -X GET "https://api.cloudflare.com/client/v4/zones/${ZONE_ID}/dns_records?name=${DNS_RECORD}" \
-      -H "Authorization: Bearer ${API_TOKEN}" \
-      -H "Content-Type: application/json" | jq -r '.result[0].id')
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line_number=$((line_number + 1))
+    line="${line%$'\r'}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
 
-  # Check if we got a valid RECORD_ID
-  if [ -z "$RECORD_ID" ]; then
-      echo "Failed to get DNS record ID for ${DNS_RECORD} in zone ${ZONE_ID}"
-      return
-  fi
+    [[ -z "$line" || "${line:0:1}" == '#' ]] && continue
 
-  # Fetch current DNS record details
-  RECORD=$(curl -s -X GET "https://api.cloudflare.com/client/v4/zones/${ZONE_ID}/dns_records/${RECORD_ID}" \
-      -H "Authorization: Bearer ${API_TOKEN}" \
-      -H "Content-Type: application/json")
-
-  # Extract existing IP from the current DNS record
-  EXISTING_IP=$(echo $RECORD | jq -r '.result.content')
-  echo "Existing IP for ${DNS_RECORD} in zone ${ZONE_ID}: $EXISTING_IP"
-
-  # Check if the IP has changed
-  if [ "$IP" != "$EXISTING_IP" ]; then
-    # Update the DNS record if the IP has changed
-    RESPONSE=$(curl -s -X PUT "https://api.cloudflare.com/client/v4/zones/${ZONE_ID}/dns_records/${RECORD_ID}" \
-        -H "Authorization: Bearer ${API_TOKEN}" \
-        -H "Content-Type: application/json" \
-        --data "{\"type\":\"A\",\"name\":\"${DNS_RECORD}\",\"content\":\"${IP}\",\"ttl\":120,\"proxied\":false}")
-
-    # Check if the update was successful
-    if echo "${RESPONSE}" | grep -q '"success":true'; then
-        echo "DNS record for ${DNS_RECORD} in zone ${ZONE_ID} updated successfully."
+    if [[ "$line" =~ ^(CF_API_TOKEN|CF_ZONE_IDS)[[:space:]]*=[[:space:]]*(.*)$ ]]; then
+      key="${BASH_REMATCH[1]}"
+      value="${BASH_REMATCH[2]}"
     else
-        echo "Failed to update DNS record for ${DNS_RECORD} in zone ${ZONE_ID}:"
-        echo "${RESPONSE}"
+      die "Invalid config entry at ${config_file}:${line_number}; expected CF_API_TOKEN=... or CF_ZONE_IDS=..."
     fi
-  else
-    echo "IP address for ${DNS_RECORD} in zone ${ZONE_ID} has not changed. No update needed."
-  fi
+
+    if [[ "$value" == \'*\' ]]; then
+      [[ "${value: -1}" == "'" ]] || die "Unclosed quote at ${config_file}:${line_number}"
+      value="${value:1:${#value}-2}"
+    elif [[ "$value" == \"*\" ]]; then
+      [[ "${value: -1}" == '"' ]] || die "Unclosed quote at ${config_file}:${line_number}"
+      value="${value:1:${#value}-2}"
+    elif [[ "$value" == *[[:space:]]* ]]; then
+      die "Whitespace in config values must be quoted at ${config_file}:${line_number}"
+    fi
+
+    if [[ "$key" == 'CF_API_TOKEN' && -z "${CF_API_TOKEN:-}" ]]; then
+      CF_API_TOKEN="$value"
+    elif [[ "$key" == 'CF_ZONE_IDS' && -z "${CF_ZONE_IDS:-}" ]]; then
+      CF_ZONE_IDS="$value"
+    fi
+  done <"$config_file"
 }
-# Iterate over provided BASE_NAMEs and predefined ZONE_IDs
-for ZONE_ID in "${ZONE_IDS[@]}"; do
-  for BASE_NAME in "$@"; do
-    update_dns_record $ZONE_ID $BASE_NAME
+
+is_ipv4() {
+  local ip="$1"
+  local octet
+  local -a octets
+
+  [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+  IFS='.' read -r -a octets <<<"$ip"
+
+  for octet in "${octets[@]}"; do
+    ((10#$octet <= 255)) || return 1
   done
-done
+}
+
+api_error_message() {
+  local payload="$1"
+  local message
+
+  message=$(jq -r '[.errors[]? | (.message // empty)] | join("; ")' <<<"$payload" 2>/dev/null) || message=""
+  printf '%s' "${message:-unknown Cloudflare API error}"
+}
+
+# Make a Cloudflare API request and print the response body on success.
+cf_api_request() {
+  local method="$1"
+  local path="$2"
+  local response
+  local body
+  local http_status
+  local curl_status=0
+  local request_url="${CF_API_BASE_URL%/}${path}"
+
+  shift 2
+
+  response=$(curl \
+    --silent \
+    --show-error \
+    --location \
+    --request "$method" \
+    --header "Authorization: Bearer ${CF_API_TOKEN}" \
+    --header 'Content-Type: application/json' \
+    --connect-timeout "$CURL_CONNECT_TIMEOUT" \
+    --max-time "$CURL_MAX_TIME" \
+    --retry 3 \
+    --retry-delay 1 \
+    "$@" \
+    --write-out $'\n%{http_code}' \
+    "$request_url") || curl_status=$?
+
+  if ((curl_status != 0)); then
+    log_error "Cloudflare API request failed: ${method} ${path} (curl exit ${curl_status})"
+    return 1
+  fi
+
+  http_status="${response##*$'\n'}"
+  body="${response%$'\n'*}"
+
+  if [[ ! "$http_status" =~ ^2[0-9]{2}$ ]]; then
+    log_error "Cloudflare API request returned HTTP ${http_status}: ${method} ${path} ($(api_error_message "$body"))"
+    return 1
+  fi
+
+  printf '%s' "$body"
+}
+
+get_public_ip() {
+  local ip
+  local curl_status=0
+
+  ip=$(curl \
+    --fail \
+    --silent \
+    --show-error \
+    --location \
+    --connect-timeout "$CURL_CONNECT_TIMEOUT" \
+    --max-time "$CURL_MAX_TIME" \
+    --retry 3 \
+    --retry-delay 1 \
+    "$IP_SERVICE_URL") || curl_status=$?
+
+  ((curl_status == 0)) || die "Unable to determine the public IPv4 address (curl exit ${curl_status})"
+  ip="${ip//$'\r'/}"
+
+  is_ipv4 "$ip" || die "The IP service returned an invalid IPv4 address: ${ip:-<empty>}"
+  printf '%s' "$ip"
+}
+
+get_zone_name() {
+  local zone_id="$1"
+  local response
+  local domain_name
+
+  response=$(cf_api_request GET "/zones/${zone_id}") || return 1
+
+  if ! jq -e '.success == true' >/dev/null <<<"$response"; then
+    log_error "Cloudflare could not read zone ${zone_id}: $(api_error_message "$response")"
+    return 1
+  fi
+
+  if ! domain_name=$(jq -er '.result.name // empty' <<<"$response"); then
+    log_error "Cloudflare returned no domain name for zone ${zone_id}"
+    return 1
+  fi
+
+  printf '%s' "$domain_name"
+}
+
+get_record() {
+  local zone_id="$1"
+  local fqdn="$2"
+  local response
+  local record_count
+
+  response=$(cf_api_request GET "/zones/${zone_id}/dns_records" \
+    --get \
+    --data-urlencode 'type=A' \
+    --data-urlencode "name=${fqdn}") || return 1
+
+  if ! jq -e '.success == true' >/dev/null <<<"$response"; then
+    log_error "Cloudflare could not read DNS record ${fqdn} in zone ${zone_id}: $(api_error_message "$response")"
+    return 1
+  fi
+
+  if ! record_count=$(jq -er '(.result // []) | length' <<<"$response"); then
+    log_error "Cloudflare returned an invalid DNS record response for ${fqdn} in zone ${zone_id}"
+    return 1
+  fi
+
+  if ((record_count == 0)); then
+    log_error "No A record found for ${fqdn} in zone ${zone_id}"
+    return 1
+  elif ((record_count > 1)); then
+    log_error "Multiple A records found for ${fqdn} in zone ${zone_id}; refusing to choose one"
+    return 1
+  fi
+
+  jq -ce '.result[0]' <<<"$response"
+}
+
+update_dns_record() {
+  local zone_id="$1"
+  local domain_name="$2"
+  local base_name="$3"
+  local public_ip="$4"
+  local fqdn
+  local record
+  local record_id
+  local existing_ip
+  local payload
+  local response
+
+  if [[ "$base_name" == '@' ]]; then
+    fqdn="$domain_name"
+  else
+    fqdn="${base_name}.${domain_name}"
+  fi
+
+  log INFO "Checking ${fqdn} in zone ${zone_id}"
+
+  record=$(get_record "$zone_id" "$fqdn") || return 1
+
+  if ! record_id=$(jq -er '.id // empty' <<<"$record"); then
+    log_error "DNS record ${fqdn} has no record ID"
+    return 1
+  fi
+
+  if ! existing_ip=$(jq -er '.content // empty' <<<"$record"); then
+    log_error "DNS record ${fqdn} has no content"
+    return 1
+  fi
+
+  if [[ "$public_ip" == "$existing_ip" ]]; then
+    log INFO "${fqdn} already points to ${public_ip}; no update needed"
+    unchanged_count=$((unchanged_count + 1))
+    return 0
+  fi
+
+  if ! payload=$(jq -cn \
+    --arg name "$fqdn" \
+    --arg content "$public_ip" \
+    --argjson ttl "$TTL" \
+    --argjson proxied "$PROXIED" \
+    '{type: "A", name: $name, content: $content, ttl: $ttl, proxied: $proxied}'); then
+    log_error "Could not construct the update payload for ${fqdn}"
+    return 1
+  fi
+
+  log INFO "Updating ${fqdn}: ${existing_ip} -> ${public_ip}"
+  response=$(cf_api_request PUT "/zones/${zone_id}/dns_records/${record_id}" \
+    --data "$payload") || return 1
+
+  if ! jq -e '.success == true' >/dev/null <<<"$response"; then
+    log_error "Cloudflare rejected the update for ${fqdn}: $(api_error_message "$response")"
+    return 1
+  fi
+
+  log INFO "Updated ${fqdn} successfully"
+  updated_count=$((updated_count + 1))
+}
+
+validate_configuration() {
+  local zone_id
+
+  [[ -n "${CF_API_TOKEN:-}" ]] || die "CF_API_TOKEN is not set"
+  [[ -n "${CF_ZONE_IDS:-}" ]] || die "CF_ZONE_IDS is not set"
+
+  [[ "$TTL" =~ ^[0-9]+$ ]] || die "CF_TTL must be a positive integer"
+  ((TTL > 0)) || die "CF_TTL must be greater than zero"
+
+  case "${PROXIED,,}" in
+    true|false) PROXIED="${PROXIED,,}" ;;
+    *) die "CF_PROXIED must be true or false" ;;
+  esac
+
+  IFS=',' read -r -a ZONE_IDS <<<"$CF_ZONE_IDS"
+  (( ${#ZONE_IDS[@]} > 0 )) || die "CF_ZONE_IDS does not contain any zone IDs"
+
+  for zone_id in "${ZONE_IDS[@]}"; do
+    [[ -n "$zone_id" && "$zone_id" != *[[:space:]]* ]] || die "CF_ZONE_IDS contains an invalid zone ID"
+  done
+}
+
+validate_arguments() {
+  local base_name
+
+  if (($# == 0)); then
+    usage >&2
+    exit 64
+  fi
+
+  if (($# == 1)) && [[ "$1" == '-h' || "$1" == '--help' ]]; then
+    usage
+    exit 0
+  fi
+
+  for base_name in "$@"; do
+    [[ -n "$base_name" ]] || die "Base names must not be empty"
+    [[ "$base_name" != -* ]] || die "Base names must not start with '-': ${base_name}"
+    [[ "$base_name" != *[[:space:]]* ]] || die "Base names must not contain whitespace: ${base_name}"
+  done
+}
+
+main() {
+  local public_ip
+  local zone_id
+  local domain_name
+  local base_name
+  local failed_count=0
+  updated_count=0
+  unchanged_count=0
+
+  validate_arguments "$@"
+  load_config_file "$CONFIG_FILE"
+  validate_configuration
+  require_command curl
+  require_command jq
+
+  public_ip=$(get_public_ip)
+  log INFO "Current public IPv4 address: ${public_ip}"
+
+  for zone_id in "${ZONE_IDS[@]}"; do
+    if ! domain_name=$(get_zone_name "$zone_id"); then
+      failed_count=$((failed_count + 1))
+      continue
+    fi
+
+    log INFO "Using zone ${zone_id} (${domain_name})"
+
+    for base_name in "$@"; do
+      if ! update_dns_record "$zone_id" "$domain_name" "$base_name" "$public_ip"; then
+        failed_count=$((failed_count + 1))
+      fi
+    done
+  done
+
+  log INFO "Summary: ${updated_count} updated, ${unchanged_count} unchanged, ${failed_count} failed"
+  ((failed_count == 0)) || exit 1
+}
+
+main "$@"
