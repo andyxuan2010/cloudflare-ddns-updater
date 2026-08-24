@@ -1,5 +1,8 @@
 ## Cloudflare DDNS updater
 
+Both updater scripts are version 1.2.0 and use the same update and fallback
+behavior.
+
 ### Prerequisites
 
 #### Cloudflare account
@@ -46,6 +49,12 @@ the A record for each base name in each configured zone only if the public IPv4
 address has changed. For example, `router` updates
 `router.example1.com` and `router.example2.com` when both zones are listed in
 `CF_ZONE_IDS`. Use `@` as the base name to update the zone apex record.
+
+The public-IP services are tried in order. Each response must be a valid IPv4
+address; request failures and invalid responses are logged and the next
+service is tried. If all services fail, the run exits without changing DNS.
+Before any DNS update, the current A record is read and compared with the
+discovered address. If they match, no PUT request is sent.
 
 The default DNS TTL is 120 seconds and records are not proxied. These can be
 changed with `CF_TTL` and `CF_PROXIED`. See `./updatedns.sh --help` for all
@@ -98,10 +107,10 @@ $env:CF_ZONE_IDS = 'zone-id-1,zone-id-2'
 ```
 
 It uses the same `.updatedns.conf` format, environment-variable precedence,
-default `updatedns.log` location, and `CF_LOG_LEVEL` values as the Bash
-script. Custom log files use `CF_LOG_FILE`; syslog mode sends RFC 5424 UDP
-messages to `CF_SYSLOG_HOST` and `CF_SYSLOG_PORT` (defaults: `127.0.0.1` and
-`514`). For example:
+default `updatedns.log` location, public-IP fallback services, no-change check,
+and `CF_LOG_LEVEL` values as the Bash script. Custom log files use
+`CF_LOG_FILE`; syslog mode sends RFC 5424 UDP messages to `CF_SYSLOG_HOST` and
+`CF_SYSLOG_PORT` (defaults: `127.0.0.1` and `514`). For example:
 
 ```powershell
 $env:CF_LOG_FILE = 'C:\Logs\cloudflare-ddns.log'
