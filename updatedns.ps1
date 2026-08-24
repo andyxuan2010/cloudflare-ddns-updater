@@ -1,17 +1,20 @@
 #requires -Version 5.1
 
 # Cloudflare DDNS Updater (PowerShell)
-# Version: 1.1.0
+# Version: 1.2.0
 # Purpose:
 #   Keep Cloudflare DNS A records synchronized with the current public IPv4
 #   address for one or more base names across configured zones on Windows.
 # Features:
 #   - Safe environment/config-file based configuration with precedence rules.
 #   - Cloudflare API updates with retries, timeouts, and response validation.
+#   - IPv4 discovery with multiple public services and automatic fallback.
 #   - Configurable file or UDP syslog logging with severity filtering.
 # Maintainer: Andy Xuan@CCOE
 #
 # Change History:
+#   2026-08-23 - v1.2.0 - Added multiple public IPv4 services with fallback
+#                         and strengthened network validation.
 #   2026-08-23 - v1.1.0 - Added the Windows PowerShell implementation with
 #                         logging, retries, validation, and configuration parity.
 #
@@ -53,7 +56,7 @@ $ErrorActionPreference = 'Stop'
 
 $script:ScriptName = Split-Path -Leaf $PSCommandPath
 $script:ScriptDirectory = Split-Path -Parent $PSCommandPath
-$script:ScriptVersion = '1.1.0'
+$script:ScriptVersion = '1.2.0'
 $script:DefaultLogFile = Join-Path $script:ScriptDirectory (
     "{0}.log" -f [IO.Path]::GetFileNameWithoutExtension($script:ScriptName)
 )
@@ -67,7 +70,11 @@ $script:ApiBaseUrl = if ([string]::IsNullOrEmpty($env:CF_API_BASE_URL)) {
 } else {
     $env:CF_API_BASE_URL
 }
-$script:IpServiceUrl = 'https://api4.ipify.org'
+$script:IpServiceUrls = @(
+    'https://api4.ipify.org'
+    'https://ifconfig.me/ip'
+    'https://ipv4.icanhazip.com'
+)
 $script:ConnectTimeoutText = if ([string]::IsNullOrEmpty($env:CURL_CONNECT_TIMEOUT)) {
     '10'
 } else {
@@ -490,20 +497,29 @@ function Invoke-CloudflareRequest {
 }
 
 function Get-PublicIp {
-    Write-Log -Level DEBUG -Message 'Requesting the current public IPv4 address'
+    $lastError = $null
 
-    try {
-        $ip = Invoke-RestMethodWithRetry -Uri $script:IpServiceUrl -Method GET
-    } catch {
-        throw "Unable to determine the public IPv4 address: $($_.Exception.Message)"
+    foreach ($serviceUrl in $script:IpServiceUrls) {
+        Write-Log -Level DEBUG -Message "Requesting the current public IPv4 address from ${serviceUrl}"
+
+        try {
+            $ip = Invoke-RestMethodWithRetry -Uri $serviceUrl -Method GET
+            $ip = ([string]$ip).Trim()
+
+            if (Test-IPv4 -Address $ip) {
+                Write-Log -Level DEBUG -Message "Public IPv4 address obtained from ${serviceUrl}"
+                return $ip
+            }
+
+            $lastError = 'The service returned an invalid IPv4 address'
+            Write-Log -Level WARNING -Message "Public IPv4 service returned an invalid address: ${serviceUrl}"
+        } catch {
+            $lastError = $_.Exception.Message
+            Write-Log -Level WARNING -Message "Public IPv4 service failed: ${serviceUrl} ($lastError)"
+        }
     }
 
-    $ip = ([string]$ip).Trim()
-    if (-not (Test-IPv4 -Address $ip)) {
-        throw "The IP service returned an invalid IPv4 address: $ip"
-    }
-
-    return $ip
+    throw "Unable to determine the public IPv4 address from all configured services. Last error: ${lastError}"
 }
 
 function Get-ZoneName {

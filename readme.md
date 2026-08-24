@@ -40,8 +40,10 @@ either value can be overridden independently. The file is ignored by Git; on
 Linux, protect it with `chmod 600 .updatedns.conf`. Set `CF_CONFIG_FILE` to
 use a different config-file path.
 
-The script updates the A record for each base name in each configured zone if
-the public IPv4 address has changed. For example, `router` updates
+The script discovers the public IPv4 address using `api4.ipify.org`, with
+`ifconfig.me/ip` and `ipv4.icanhazip.com` as automatic fallbacks. It updates
+the A record for each base name in each configured zone only if the public IPv4
+address has changed. For example, `router` updates
 `router.example1.com` and `router.example2.com` when both zones are listed in
 `CF_ZONE_IDS`. Use `@` as the base name to update the zone apex record.
 

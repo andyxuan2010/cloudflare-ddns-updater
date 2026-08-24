@@ -1,17 +1,20 @@
 #!/usr/bin/env bash
 
 # Cloudflare DDNS Updater
-# Version: 1.1.0
+# Version: 1.2.0
 # Purpose:
 #   Keep Cloudflare DNS A records synchronized with the current public IPv4
 #   address for one or more base names across configured zones.
 # Features:
 #   - Safe environment/config-file based configuration with precedence rules.
 #   - Cloudflare API updates with retries, timeouts, and response validation.
+#   - IPv4 discovery with multiple public services and automatic fallback.
 #   - Configurable file or syslog logging with severity filtering.
 # Maintainer: Andy Xuan@CCOE
 #
 # Change History:
+#   2026-08-23 - v1.2.0 - Added multiple public IPv4 services with fallback
+#                         and strengthened input and network validation.
 #   2026-08-23 - v1.1.0 - Improved configuration and reliability; added
 #                         configurable file/syslog logging and log levels.
 #   2024-07-08 - v1.0.0 - Initial Cloudflare DDNS updater implementation.
@@ -53,7 +56,11 @@ readonly SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" && pwd -P)"
 readonly CONFIG_FILE="${CF_CONFIG_FILE:-${SCRIPT_DIR}/.updatedns.conf}"
 readonly DEFAULT_LOG_FILE="${SCRIPT_DIR}/${SCRIPT_NAME%.sh}.log"
 readonly CF_API_BASE_URL="${CF_API_BASE_URL:-https://api.cloudflare.com/client/v4}"
-readonly IP_SERVICE_URL="https://api4.ipify.org"
+readonly -a IP_SERVICE_URLS=(
+  'https://api4.ipify.org'
+  'https://ifconfig.me/ip'
+  'https://ipv4.icanhazip.com'
+)
 readonly CURL_CONNECT_TIMEOUT="${CURL_CONNECT_TIMEOUT:-10}"
 readonly CURL_MAX_TIME="${CURL_MAX_TIME:-30}"
 
@@ -316,27 +323,46 @@ cf_api_request() {
 }
 
 get_public_ip() {
+  local service_url
   local ip
-  local curl_status=0
+  local raw_ip
+  local curl_status
 
-  log DEBUG "Requesting the current public IPv4 address"
+  for service_url in "${IP_SERVICE_URLS[@]}"; do
+    log DEBUG "Requesting the current public IPv4 address from ${service_url}"
+    curl_status=0
 
-  ip=$(curl \
-    --fail \
-    --silent \
-    --show-error \
-    --location \
-    --connect-timeout "$CURL_CONNECT_TIMEOUT" \
-    --max-time "$CURL_MAX_TIME" \
-    --retry 3 \
-    --retry-delay 1 \
-    "$IP_SERVICE_URL") || curl_status=$?
+    raw_ip=$(curl \
+      --fail \
+      --silent \
+      --show-error \
+      --location \
+      --connect-timeout "$CURL_CONNECT_TIMEOUT" \
+      --max-time "$CURL_MAX_TIME" \
+      --retry 3 \
+      --retry-delay 1 \
+      "$service_url") || curl_status=$?
 
-  ((curl_status == 0)) || die "Unable to determine the public IPv4 address (curl exit ${curl_status})"
-  ip="${ip//$'\r'/}"
+    if ((curl_status != 0)); then
+      log WARNING "Public IPv4 service failed: ${service_url} (curl exit ${curl_status})"
+      continue
+    fi
 
-  is_ipv4 "$ip" || die "The IP service returned an invalid IPv4 address: ${ip:-<empty>}"
-  printf '%s' "$ip"
+    ip="${raw_ip//$'\r'/}"
+    ip="${ip//$'\n'/}"
+    ip="${ip//$'\t'/}"
+    ip="${ip// /}"
+
+    if is_ipv4 "$ip"; then
+      log DEBUG "Public IPv4 address obtained from ${service_url}"
+      printf '%s' "$ip"
+      return 0
+    fi
+
+    log WARNING "Public IPv4 service returned an invalid address: ${service_url}"
+  done
+
+  return 1
 }
 
 get_zone_name() {
@@ -461,6 +487,12 @@ validate_configuration() {
   [[ "$TTL" =~ ^[0-9]+$ ]] || die "CF_TTL must be a positive integer"
   ((TTL > 0)) || die "CF_TTL must be greater than zero"
 
+  [[ "$CURL_CONNECT_TIMEOUT" =~ ^[0-9]+$ ]] || die "CURL_CONNECT_TIMEOUT must be a positive integer"
+  ((CURL_CONNECT_TIMEOUT > 0)) || die "CURL_CONNECT_TIMEOUT must be greater than zero"
+
+  [[ "$CURL_MAX_TIME" =~ ^[0-9]+$ ]] || die "CURL_MAX_TIME must be a positive integer"
+  ((CURL_MAX_TIME > 0)) || die "CURL_MAX_TIME must be greater than zero"
+
   case "${PROXIED,,}" in
     true|false) PROXIED="${PROXIED,,}" ;;
     *) die "CF_PROXIED must be true or false" ;;
@@ -512,7 +544,9 @@ main() {
   require_command curl
   require_command jq
 
-  public_ip=$(get_public_ip)
+  if ! public_ip=$(get_public_ip); then
+    die "Unable to determine the public IPv4 address from all configured services"
+  fi
   log INFO "Current public IPv4 address: ${public_ip}"
 
   for zone_id in "${ZONE_IDS[@]}"; do
