@@ -141,3 +141,15 @@ This is a homemade way to replace no-ip.com DDNS and avoid its two-week renewal
 notice.
 
 Cloudflare can host dns and email and simple website permanently free, with many addon services like CDN/WAF etc.
+
+## Pipeline and usage summary
+
+GitHub Actions is used only to publish the documentation page on pushes to
+`main`; it never runs the DNS updater or receives Cloudflare credentials. The
+runtime pipeline is the scheduled Bash or PowerShell command described above:
+discover the public IPv4 address, compare the current A record, and update only
+when the address changed.
+
+For a first run, use `DRY_RUN` or a test zone, verify `CF_ZONE_IDS` and record
+names, then schedule `updatedns.sh` with cron or `updatedns.ps1` with Task
+Scheduler. Keep `.updatedns.conf` and logs outside source control.
